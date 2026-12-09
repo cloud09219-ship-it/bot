@@ -1,0 +1,8 @@
+.env
+*.db
+*.db-journal
+*.restore
+*.upload
+*.before-restore
+venv/
+__pycache__/
