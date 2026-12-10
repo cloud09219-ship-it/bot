@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 import segno
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -112,7 +112,10 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE TABLE IF NOT EXISTS stock (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     product_id INTEGER NOT NULL REFERENCES products(id),
-    data TEXT NOT NULL,
+    data TEXT NOT NULL DEFAULT '',
+    file_id TEXT,
+    file_type TEXT,
+    order_id INTEGER,
     sold INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS orders (
@@ -151,6 +154,9 @@ MIGRATIONS = [
     ("products", "category_id", "INTEGER"),
     ("orders", "qty", "INTEGER NOT NULL DEFAULT 1"),
     ("orders", "refunded", "INTEGER NOT NULL DEFAULT 0"),
+    ("stock", "file_id", "TEXT"),
+    ("stock", "file_type", "TEXT"),
+    ("stock", "order_id", "INTEGER"),
 ]
 
 _LOOP = None
@@ -349,8 +355,9 @@ def create_product(d):
             ),
         )
         pid = cur.lastrowid
-        for item in d.get("items", []):
-            c.execute("INSERT INTO stock (product_id, data) VALUES (?,?)", (pid, item))
+        for it in d.get("items", []):
+            c.execute("INSERT INTO stock (product_id, data, file_id, file_type) VALUES (?,?,?,?)",
+                      (pid, it.get("data") or "", it.get("file_id"), it.get("file_type")))
         return pid
 
 
@@ -367,24 +374,28 @@ def purchase(uid, pid, qty):
         u = c.execute("SELECT balance FROM users WHERE id=?", (uid,)).fetchone()
         if not u or u["balance"] < total:
             return {"status": "insufficient", "product": p, "total": total}
-        items = []
+        items, stock_ids = [], []
         if p["kind"] == "stock":
             rows = c.execute(
-                "SELECT id, data FROM stock WHERE product_id=? AND sold=0 ORDER BY id LIMIT ?", (pid, qty)
+                "SELECT id, data, file_id, file_type FROM stock WHERE product_id=? AND sold=0 ORDER BY id LIMIT ?",
+                (pid, qty),
             ).fetchall()
             if len(rows) < qty:
                 return {"status": "out_of_stock", "product": p, "available": len(rows)}
-            for r in rows:
-                c.execute("UPDATE stock SET sold=1 WHERE id=?", (r["id"],))
-                items.append(r["data"])
-        elif p["content"]:
-            items = [p["content"]]
+            stock_ids = [r["id"] for r in rows]
+            items = [{"data": r["data"], "file_id": r["file_id"], "file_type": r["file_type"]} for r in rows]
+        elif p["content"] or p["file_id"]:
+            items = [{"data": p["content"], "file_id": p["file_id"], "file_type": p["file_type"]}]
+        delivered = "\n".join(i["data"] for i in items if i["data"])
         c.execute("UPDATE users SET balance = balance - ? WHERE id=?", (total, uid))
         cur = c.execute(
             "INSERT INTO orders (user_id, product_id, qty, price, delivered) VALUES (?,?,?,?,?)",
-            (uid, pid, qty, total, "\n".join(items)),
+            (uid, pid, qty, total, delivered),
         )
-        return {"status": "ok", "product": p, "items": items, "order_id": cur.lastrowid, "qty": qty, "total": total}
+        oid = cur.lastrowid
+        for sid in stock_ids:
+            c.execute("UPDATE stock SET sold=1, order_id=? WHERE id=?", (oid, sid))
+        return {"status": "ok", "product": p, "items": items, "order_id": oid, "qty": qty, "total": total}
 
 
 def refund_order(oid):
@@ -502,8 +513,13 @@ def product_icon(p):
 
 def kind_label(p):
     if p["kind"] == "stock":
-        return "🔑 Stock items (unique for each buyer)"
-    return "📁 File (same for everyone)" if p["file_id"] else "📄 Text / Link (same for everyone)"
+        return "🔑 Unique for each buyer (stock items)"
+    parts = []
+    if p["content"]:
+        parts.append("text")
+    if p["file_id"]:
+        parts.append(f"file: {p['file_type'] or 'document'}")
+    return "🔁 Same for everyone (" + (" + ".join(parts) or "nothing set yet") + ")"
 
 
 def product_label(p):
@@ -587,12 +603,14 @@ async def send_long(bot, chat_id, text, rows=None):
             await bot.send_message(chat_id, plain, reply_markup=markup, parse_mode=None)
 
 
-async def send_file(bot, chat_id, p):
-    sender = {
-        "document": bot.send_document, "photo": bot.send_photo,
-        "video": bot.send_video, "audio": bot.send_audio,
-    }.get(p["file_type"] or "document", bot.send_document)
-    await sender(chat_id, p["file_id"])
+FILE_SENDERS = {
+    "document": "send_document", "photo": "send_photo", "video": "send_video", "audio": "send_audio",
+    "voice": "send_voice", "animation": "send_animation", "video_note": "send_video_note", "sticker": "send_sticker",
+}
+
+
+async def send_file(bot, chat_id, file_id, file_type):
+    await getattr(bot, FILE_SENDERS.get(file_type or "document", "send_document"))(chat_id, file_id)
 
 
 async def notify_admins(bot, text, rows=None):
@@ -743,14 +761,11 @@ def upi_qr_png(amount, dep_id):
 # Customer pages
 # ----------------------------------------------------------------------------
 
-def home_rows(uid):
-    rows = [
+def home_rows(uid=None):
+    return [
         [B("🛍 Shop", "shop"), B("💰 Wallet", "wallet")],
         [B("📦 My Orders", "orders:0"), B("🆘 Support", "support")],
     ]
-    if is_admin(uid):
-        rows.append([B("⚙️ Admin Panel", "a:home")])
-    return rows
 
 
 async def page_home(update, context):
@@ -763,6 +778,8 @@ async def page_home(update, context):
     ]
     if not shop_open():
         lines += ["", "🔒 <i>Orders are paused right now.</i>"]
+    if is_admin(user.id):
+        lines += ["", "<i>🔧 Admin: send /admin to open the admin panel</i>"]
     lines.append(LINE)
     await show(update, context, "\n".join(lines), home_rows(user.id))
 
@@ -865,16 +882,20 @@ async def page_confirm(update, context, pid, qty, cid="all"):
 
 
 async def deliver(bot, uid, p, items, order_id, qty, total):
+    texts = [it["data"] for it in items if it.get("data")]
+    files = [it for it in items if it.get("file_id")]
     lines = [
         f"✅ <b>Order #{order_id} successful!</b>", LINE,
         f"📦 {esc(p['name'])} × {qty}", f"💵 Paid: <b>{inr(total)}</b>",
     ]
-    if items:
-        lines += ["", "🔑 <b>Your delivery</b> (tap to copy):"] + [f"<code>{esc(i)}</code>" for i in items]
+    if texts:
+        lines += ["", "🔑 <b>Your delivery</b> (tap to copy):"] + [f"<code>{esc(t)}</code>" for t in texts]
+    if files:
+        lines += ["", f"📎 <b>{len(files)} file(s)</b> are sent below 👇"]
     lines += ["", "Thank you for shopping with us! ❤️"]
     await send_long(bot, uid, "\n".join(lines))
-    if p["file_id"]:
-        await send_file(bot, uid, p)
+    for it in files:
+        await send_file(bot, uid, it["file_id"], it["file_type"])
 
 
 async def do_purchase(update, context, pid, qty):
@@ -1080,17 +1101,24 @@ async def page_order(update, context, oid):
 
 async def resend_delivery(update, context, oid):
     uid = update.effective_user.id
-    o = q("SELECT o.*, p.name, p.file_id, p.file_type FROM orders o JOIN products p ON p.id=o.product_id "
+    o = q("SELECT o.*, p.name, p.kind, p.content, p.file_id, p.file_type FROM orders o JOIN products p ON p.id=o.product_id "
           "WHERE o.id=? AND o.user_id=? AND o.refunded=0", (oid, uid), one=True)
     if not o:
         return
-    items = [i for i in (o["delivered"] or "").split("\n") if i]
+    items = [dict(r) for r in q("SELECT data, file_id, file_type FROM stock WHERE order_id=? ORDER BY id", (oid,))]
+    if not items:
+        if o["kind"] == "static":
+            items = [{"data": o["content"], "file_id": o["file_id"], "file_type": o["file_type"]}]
+        else:  # older orders: only the text was saved
+            items = [{"data": ln, "file_id": None, "file_type": None} for ln in (o["delivered"] or "").split("\n") if ln]
+    texts = [i["data"] for i in items if i.get("data")]
+    files = [i for i in items if i.get("file_id")]
     lines = [f"📩 <b>Delivery for order #{o['id']}</b>", LINE, f"📦 {esc(o['name'])} × {o['qty']}"]
-    if items:
-        lines += [""] + [f"<code>{esc(i)}</code>" for i in items]
+    if texts:
+        lines += [""] + [f"<code>{esc(t)}</code>" for t in texts]
     await send_long(context.bot, uid, "\n".join(lines))
-    if o["file_id"]:
-        await send_file(context.bot, uid, o)
+    for it in files:
+        await send_file(context.bot, uid, it["file_id"], it["file_type"])
 
 
 async def user_router(update, context, parts):
@@ -1220,10 +1248,10 @@ async def ap_manage(update, context, pid, note=None):
         lines.insert(len(lines) - 1, f"📦 Stock: <b>{stock_left(pid)}</b> available · {stock_sold(pid)} sold")
         rows.append([B("➕ Add stock", f"a:psadd:{pid}"), B("📋 View stock", f"a:psview:{pid}")])
         rows.append([B("🗑 Clear unsold stock", f"a:pclr:{pid}")])
-    elif p["file_id"]:
-        rows.append([B("📁 Replace file", f"a:pfile:{pid}")])
     else:
-        rows.append([B("✏️ Edit text / link", f"a:pe:{pid}:content")])
+        rows.append([B("✏️ Edit text / link", f"a:pe:{pid}:content"), B("📁 Set / replace file", f"a:pfile:{pid}")])
+        if p["file_id"]:
+            rows.append([B("🗑 Remove file", f"a:pfdel:{pid}")])
     rows.append([B("🔴 Hide" if p["active"] else "🟢 Show", f"a:ptog:{pid}"), B("🗑 Delete", f"a:pdel:{pid}")])
     rows.append([B("⬅️ Products", "a:prods:0")])
     await show(update, context, "\n".join(lines), rows)
@@ -1233,10 +1261,11 @@ async def ap_stock_view(update, context, pid):
     p = get_product(pid)
     if not p:
         return
-    items = q("SELECT data FROM stock WHERE product_id=? AND sold=0 ORDER BY id", (pid,))
+    items = q("SELECT data, file_id, file_type FROM stock WHERE product_id=? AND sold=0 ORDER BY id", (pid,))
     lines = [f"📋 <b>Stock — {esc(p['name'])}</b>", LINE, f"Unsold items: <b>{len(items)}</b>", ""]
     for r in items[:25]:
-        lines.append(f"<code>{esc(r['data'][:80])}</code>")
+        tag = f"📁 {r['file_type']} " if r["file_id"] else ""
+        lines.append(f"{tag}<code>{esc(r['data'][:80])}</code>" if r["data"] else tag.strip())
     if len(items) > 25:
         lines.append(f"… and {len(items) - 25} more")
     await show(update, context, "\n".join(lines), [[B("➕ Add stock", f"a:psadd:{pid}")], [B("⬅️ Back", f"a:p:{pid}")]])
@@ -1437,27 +1466,31 @@ STEP_ORDER = ["name", "desc", "price", "kind", "content", "cat", "preview"]
 
 
 def extract_file(msg):
-    if msg.document:
-        return msg.document.file_id, "document"
-    if msg.photo:
-        return msg.photo[-1].file_id, "photo"
-    if getattr(msg, "video", None):
-        return msg.video.file_id, "video"
-    if getattr(msg, "audio", None):
-        return msg.audio.file_id, "audio"
+    """(file_id, file_type) for any media a customer can receive, or (None, None)."""
+    for attr, ftype in (("animation", "animation"), ("sticker", "sticker"), ("video_note", "video_note"),
+                        ("voice", "voice"), ("audio", "audio"), ("video", "video"), ("document", "document")):
+        obj = getattr(msg, attr, None)   # animation is checked before document: GIFs carry both
+        if obj:
+            return obj.file_id, ftype
+    photo = getattr(msg, "photo", None)
+    if photo:
+        return photo[-1].file_id, "photo"
     return None, None
 
 
-async def read_items(bot, msg, text):
-    """Stock items from the message text (one per line) or from an uploaded .txt file."""
-    if msg.document and (msg.document.file_name or "").lower().endswith(".txt"):
-        if msg.document.file_size and msg.document.file_size > 1_000_000:
-            return None
-        tg_file = await bot.get_file(msg.document.file_id)
-        data = await tg_file.download_as_bytearray()
-        text = bytes(data).decode("utf-8", errors="ignore")
-    items = [ln.strip()[:1000] for ln in text.splitlines() if ln.strip()]
-    return items[:5000]
+async def items_from_message(bot, msg, text):
+    """Stock items from one admin message: text lines, a .txt list, or a single file (caption = its text)."""
+    doc = getattr(msg, "document", None)
+    if doc and (doc.file_name or "").lower().endswith(".txt"):
+        if doc.file_size and doc.file_size > 1_000_000:
+            return []
+        tg_file = await bot.get_file(doc.file_id)
+        raw = bytes(await tg_file.download_as_bytearray()).decode("utf-8", errors="ignore")
+        return [{"data": ln.strip()[:1000], "file_id": None, "file_type": None} for ln in raw.splitlines() if ln.strip()][:5000]
+    fid, ftype = extract_file(msg)
+    if fid:
+        return [{"data": text[:1000], "file_id": fid, "file_type": ftype}]
+    return [{"data": ln.strip()[:1000], "file_id": None, "file_type": None} for ln in text.splitlines() if ln.strip()][:5000]
 
 
 def next_step(current):
@@ -1480,21 +1513,36 @@ async def padd_prompt(update, context):
     elif step == "price":
         await show(update, context, head + "💵 Send the <b>price in rupees</b>.\nExamples: <code>199</code> or <code>49.50</code>", [cancel])
     elif step == "kind":
-        await show(update, context, head + "🧩 What does the customer receive?", [
-            [B("🔑 Stock items (a unique key/account for each buyer)", "a:wk:stock")],
-            [B("📄 Text or link (same for everyone)", "a:wk:text")],
-            [B("📁 File (same for everyone)", "a:wk:file")],
-            cancel,
-        ])
+        await show(update, context, head + "🧩 <b>How is this product delivered?</b>\n\n"
+                   "🔁 <b>Same for everyone</b> — you upload ONE thing and every buyer gets the same.\n"
+                   "<i>Example: a shared Netflix login, a link, a PDF.</i>\n\n"
+                   "🔑 <b>Unique for each buyer</b> — you upload MANY items and each buyer gets a different one.\n"
+                   "<i>Example: Prime Video IDs, license keys, personal files.</i>", [
+                       [B("🔁 Same for everyone", "a:wk:same")],
+                       [B("🔑 Unique for each buyer", "a:wk:unique")],
+                       cancel])
     elif step == "content":
-        if d["mode"] == "stock":
-            await show(update, context, head + "🔑 Send your <b>stock items — one item per line</b> (keys, accounts, links…).\n"
-                       "You can also upload a <b>.txt</b> file with one item per line.\n\n"
-                       "Have no items yet? Tap Skip and add stock later.", [[B("⏭ Skip", "a:wskip")], cancel])
-        elif d["mode"] == "text":
-            await show(update, context, head + "📄 Send the <b>text or link</b> that every buyer receives after paying.", [cancel])
+        if d["mode"] == "same":
+            have = []
+            if d.get("content"):
+                have.append("📄 text")
+            if d.get("file_id"):
+                have.append(f"📁 {d['file_type']}")
+            status = ("✅ <b>Saved:</b> " + " + ".join(have)) if have else "Nothing added yet."
+            rows = ([[B("✅ Done — continue", "a:wdone")]] if have else []) + [cancel]
+            await show(update, context, head + "🔁 <b>Same for everyone</b>\nSend what every buyer will receive:\n"
+                       "• text or a link\n"
+                       "• any file: document, photo, video, audio, voice, GIF, video note or sticker\n"
+                       "• a file with a caption delivers both\n\n"
+                       "You can send a text <b>and</b> a file, then tap Done.\n\n" + status, rows)
         else:
-            await show(update, context, head + "📁 Send the <b>file</b> every buyer receives (document, photo, video or audio).", [cancel])
+            n = len(d.get("items", []))
+            await show(update, context, head + "🔑 <b>Unique for each buyer</b>\nSend the items one by one. Each item goes to exactly one buyer:\n"
+                       "• text — many lines in one message = many items\n"
+                       "• a file of any format = one item (its caption becomes the item's text)\n"
+                       "• a <b>.txt</b> file = a list, one item per line\n\n"
+                       f"📦 Items added so far: <b>{n}</b>\nTap Done when finished (you can also add stock later).",
+                       [[B("✅ Done — continue", "a:wdone")], cancel])
     elif step == "cat":
         rows = [[B("🚫 No category", "a:wc:0")]]
         rows += [[B(f"📂 {c['name']}", f"a:wc:{c['id']}")] for c in categories_with_counts(active_only=False)]
@@ -1502,16 +1550,16 @@ async def padd_prompt(update, context):
         await show(update, context, head + "📂 Choose a <b>category</b> for this product.", rows)
     elif step == "preview":
         cat = q("SELECT name FROM categories WHERE id=?", (d.get("cat"),), one=True) if d.get("cat") else None
-        if d["mode"] == "stock":
-            delivery = f"🔑 {len(d.get('items', []))} stock item(s)"
-        elif d["mode"] == "text":
-            delivery = f"📄 {esc(d.get('content', '')[:80])}"
+        if d["mode"] == "unique":
+            files = sum(1 for i in d.get("items", []) if i.get("file_id"))
+            delivery = f"🔑 Unique for each buyer — {len(d.get('items', []))} item(s)" + (f", {files} file(s)" if files else "")
         else:
-            delivery = f"📁 File ({d.get('file_type')})"
+            parts = (["📄 text"] if d.get("content") else []) + ([f"📁 {d['file_type']}"] if d.get("file_id") else [])
+            delivery = "🔁 Same for everyone — " + " + ".join(parts)
         lines = [
             "👀 <b>Preview</b> — check everything", LINE,
             f"📝 Name: <b>{esc(d['name'])}</b>", f"ℹ️ Description: {esc(d.get('desc')) or '<i>none</i>'}",
-            f"💵 Price: <b>{inr(d['price'])}</b>", f"🧩 Delivery: {delivery}",
+            f"💵 Price: <b>{inr(d['price'])}</b>", f"🚚 Delivery: {delivery}",
             f"📂 Category: {esc(cat['name']) if cat else '<i>none</i>'}",
         ]
         await show(update, context, "\n".join(lines), [[B("✅ Publish product", "a:wpub")], cancel])
@@ -1533,24 +1581,27 @@ async def padd_input(update, context, flow, msg, text):
             return
         d["price"] = amt
     elif step == "content":
-        if d["mode"] == "stock":
-            items = await read_items(context.bot, msg, text)
-            if not items:
-                await show(update, context, "⚠️ I could not find any items. Send them one per line, or upload a .txt file.",
-                           [[B("⏭ Skip", "a:wskip")], cancel_row()])
-                return
-            d["items"] = items
-        elif d["mode"] == "text":
-            if not text:
-                await show(update, context, "⚠️ Please send the text or link as a message.", [cancel_row()])
-                return
-            d["content"] = text[:3500]
-        else:
+        if d["mode"] == "same":
             fid, ftype = extract_file(msg)
-            if not fid:
-                await show(update, context, "⚠️ Please send a file (document, photo, video or audio).", [cancel_row()])
+            if fid:
+                d["file_id"], d["file_type"] = fid, ftype
+                if text and not d.get("content"):
+                    d["content"] = text[:3500]   # a caption becomes the text part
+            elif text:
+                d["content"] = text[:3500]
+            else:
+                await show(update, context, "⚠️ Send a text or a file.", [cancel_row()])
                 return
-            d["file_id"], d["file_type"] = fid, ftype
+        else:
+            items = await items_from_message(context.bot, msg, text)
+            if not items:
+                await show(update, context, "⚠️ I could not find any items in that message. Send text lines, a file, or a .txt list.",
+                           [[B("✅ Done — continue", "a:wdone")], cancel_row()])
+                return
+            d.setdefault("items", []).extend(items)
+            d["items"] = d["items"][:5000]
+        await padd_prompt(update, context)   # stay on this step and show what has been collected
+        return
     else:
         return  # steps answered with buttons only
     flow["step"] = next_step(step)
@@ -1576,10 +1627,14 @@ async def flow_pedit(update, context, flow, text):
             return
         run("UPDATE products SET price=? WHERE id=?", (amt, pid))
     elif field == "content":
-        if not text:
+        has_file = bool(get_product(pid)["file_id"])
+        if text == "-" and has_file:
+            run("UPDATE products SET content=NULL WHERE id=?", (pid,))
+        elif not text or text == "-":
             await show(update, context, "⚠️ Please send the new text or link.", [cancel_row()])
             return
-        run("UPDATE products SET content=? WHERE id=?", (text[:3500], pid))
+        else:
+            run("UPDATE products SET content=? WHERE id=?", (text[:3500], pid))
     context.user_data.pop("flow", None)
     await ap_manage(update, context, pid, note="✅ <b>Updated!</b>")
 
@@ -1596,21 +1651,24 @@ async def admin_flow(update, context):
     elif t == "pedit":
         await flow_pedit(update, context, flow, text)
     elif t == "pstock":
-        items = await read_items(context.bot, msg, text)
+        pid = flow["pid"]
+        items = await items_from_message(context.bot, msg, text)
         if not items:
-            await show(update, context, "⚠️ I could not find any items. Send them one per line, or upload a .txt file.", [cancel_row()])
+            await show(update, context, "⚠️ I could not find any items. Send text lines, a file, or a .txt list.",
+                       [[B("✅ Done", f"a:psdone:{pid}")]])
             return
-        run_many("INSERT INTO stock (product_id, data) VALUES (?,?)", [(flow["pid"], i) for i in items])
-        context.user_data.pop("flow", None)
-        await ap_manage(update, context, flow["pid"], note=f"✅ <b>{len(items)} item(s) added to stock.</b>")
+        run_many("INSERT INTO stock (product_id, data, file_id, file_type) VALUES (?,?,?,?)",
+                 [(pid, i["data"] or "", i["file_id"], i["file_type"]) for i in items])
+        await show(update, context, f"✅ <b>{len(items)} item(s) added.</b>\nUnsold stock now: <b>{stock_left(pid)}</b>\n\n"
+                   "Send more items, or tap Done.", [[B("✅ Done", f"a:psdone:{pid}")]])
     elif t == "pfile":
         fid, ftype = extract_file(msg)
         if not fid:
-            await show(update, context, "⚠️ Please send a file (document, photo, video or audio).", [cancel_row()])
+            await show(update, context, "⚠️ Please send a file (any format).", [cancel_row()])
             return
-        run("UPDATE products SET file_id=?, file_type=?, content=NULL WHERE id=?", (fid, ftype, flow["pid"]))
+        run("UPDATE products SET file_id=?, file_type=? WHERE id=?", (fid, ftype, flow["pid"]))
         context.user_data.pop("flow", None)
-        await ap_manage(update, context, flow["pid"], note="✅ <b>File replaced.</b>")
+        await ap_manage(update, context, flow["pid"], note="✅ <b>File saved.</b>")
     elif t == "cat_add":
         if not text:
             return
@@ -1719,19 +1777,25 @@ async def admin_router(update, context, p):
         await padd_prompt(update, context)
     elif act == "wskip":
         flow = ctx.get("flow")
-        if flow and flow["t"] == "padd" and flow["step"] in ("desc", "content"):
-            if flow["step"] == "desc":
-                flow["d"]["desc"] = ""
-            else:
-                flow["d"]["items"] = []
-            flow["step"] = next_step(flow["step"])
+        if flow and flow["t"] == "padd" and flow["step"] == "desc":
+            flow["d"]["desc"] = ""
+            flow["step"] = next_step("desc")
+            await padd_prompt(update, context)
+    elif act == "wdone":
+        flow = ctx.get("flow")
+        if flow and flow["t"] == "padd" and flow["step"] == "content":
+            d = flow["d"]
+            if d["mode"] == "same" and not (d.get("content") or d.get("file_id")):
+                await show(update, context, "⚠️ Send the text or file first, then tap Done.", [cancel_row()])
+                return
+            flow["step"] = next_step("content")
             await padd_prompt(update, context)
     elif act == "wk":
         flow = ctx.get("flow")
         if flow and flow["t"] == "padd":
             mode = p[1]
             flow["d"]["mode"] = mode
-            flow["d"]["kind"] = "stock" if mode == "stock" else "static"
+            flow["d"]["kind"] = "stock" if mode == "unique" else "static"
             flow["step"] = "content"
             await padd_prompt(update, context)
     elif act == "wc":
@@ -1769,7 +1833,12 @@ async def admin_router(update, context, p):
     elif act == "psadd":
         pid = int(p[1])
         await start_flow(update, context, {"t": "pstock", "pid": pid},
-                         f"➕ <b>Add stock</b> to product #{pid}\n{LINE}\nSend the items — <b>one per line</b> — or upload a <b>.txt</b> file.")
+                         f"➕ <b>Add stock</b> to product #{pid}\n{LINE}\nSend the items one by one:\n"
+                         "• text — many lines = many items\n• a file of any format = one item\n• a <b>.txt</b> file = a list, one item per line\n\n"
+                         "Tap Done when finished.", [[B("✅ Done", f"a:psdone:{pid}")]])
+    elif act == "psdone":
+        ctx.pop("flow", None)
+        await ap_manage(update, context, int(p[1]), note="✅ <b>Stock updated.</b>")
     elif act == "psview":
         await ap_stock_view(update, context, int(p[1]))
     elif act == "pclr":
@@ -1781,7 +1850,16 @@ async def admin_router(update, context, p):
         await ap_manage(update, context, int(p[1]), note="✅ <b>Unsold stock cleared.</b>")
     elif act == "pfile":
         pid = int(p[1])
-        await start_flow(update, context, {"t": "pfile", "pid": pid}, f"📁 Send the <b>new file</b> for product #{pid}.")
+        await start_flow(update, context, {"t": "pfile", "pid": pid},
+                         f"📁 Send the <b>file</b> for product #{pid} — any format: document, photo, video, audio, voice, GIF, video note or sticker.")
+    elif act == "pfdel":
+        pid = int(p[1])
+        prod = get_product(pid)
+        if prod and prod["content"]:
+            run("UPDATE products SET file_id=NULL, file_type=NULL WHERE id=?", (pid,))
+            await ap_manage(update, context, pid, note="✅ <b>File removed.</b>")
+        else:
+            await ap_manage(update, context, pid, note="⚠️ Add a text first — a product needs text or a file.")
 
     # ---- categories
     elif act == "cats":
@@ -2025,12 +2103,16 @@ async def post_init(app):
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     await restore_if_missing(app.bot)
     init_db()
+    public = [BotCommand("start", "Open the shop"), BotCommand("help", "Support"), BotCommand("cancel", "Cancel what you are doing")]
     try:
-        await app.bot.set_my_commands([
-            BotCommand("start", "Open the shop"), BotCommand("help", "Support"), BotCommand("cancel", "Cancel what you are doing"),
-        ])
+        await app.bot.set_my_commands(public)
     except TelegramError:
         pass
+    for admin in ADMIN_IDS:  # the /admin entry appears only in the admins' own command menu
+        try:
+            await app.bot.set_my_commands(public + [BotCommand("admin", "Open the admin panel")], scope=BotCommandScopeChat(admin))
+        except TelegramError:
+            pass
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty: nobody can open the admin panel.")
 
@@ -2047,7 +2129,8 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(
-        ~filters.COMMAND & (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO), on_message))
+        ~filters.COMMAND & (filters.TEXT | filters.PHOTO | filters.Document.ALL | filters.VIDEO | filters.AUDIO
+                            | filters.VOICE | filters.VIDEO_NOTE | filters.ANIMATION | filters.Sticker.ALL), on_message))
     app.add_error_handler(on_error)
 
     if WEBHOOK_URL:
